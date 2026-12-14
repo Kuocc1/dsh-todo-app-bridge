@@ -6,6 +6,7 @@ import { createLaunchTool } from './launch.js'
 import { createListsTool } from './lists.js'
 import { createQueryTool } from './query.js'
 import { createShortcutTool } from './shortcuts.js'
+import { createSyncTool } from './sync.js'
 
 /**
  * Build every tool this plugin registers, in registration order.
@@ -18,6 +19,7 @@ export function createTools(options) {
     createListsTool(options),
     createDeleteTool(options),
     createCompleteTool(options),
+    createSyncTool(options),
     createLaunchTool(options),
     createShortcutTool(options),
     createCloseTool(options),

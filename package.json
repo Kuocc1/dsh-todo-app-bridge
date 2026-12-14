@@ -1,6 +1,6 @@
 {
   "name": "dsh-todo-app-bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Read and add planned tasks in the local Todo清单 (todo-list) desktop app.",
   "type": "module",

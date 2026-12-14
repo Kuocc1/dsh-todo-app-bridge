@@ -1,5 +1,6 @@
 import { toolText } from './shared.js'
 import { launchApp, scheduleAppClose } from '../app-control.js'
+import { flushPendingSync, waitForAppReady } from '../app-store.js'
 
 export function createLaunchTool(options) {
   return {
@@ -48,6 +49,19 @@ export function createLaunchTool(options) {
       if (scheduled) {
         value.closeScheduledAt = scheduled.toLocaleString('zh-CN')
         value.message += ` 计划在 ${value.closeScheduledAt} 自动关闭。`
+      }
+      if (value.debugPort > 0) {
+        // A fresh window needs a moment before its store and login session are
+        // back; then push anything that never reached the account earlier.
+        const ready = await waitForAppReady(options, 10000)
+        if (ready) {
+          const flushed = await flushPendingSync(options)
+          if (flushed.pendingBefore > 0) {
+            value.message += flushed.remaining === 0
+              ? ` 已补同步 ${flushed.synced} 条之前未上传的本地改动。`
+              : ` 还有 ${flushed.remaining} 条本地改动没有同步成功，请保持应用运行后重试 todo_app_sync。`
+          }
+        }
       }
       return value
     },

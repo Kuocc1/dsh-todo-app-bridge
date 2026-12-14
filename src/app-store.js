@@ -2,7 +2,7 @@ import { sleep } from './util.js'
 import { formatDay, formatDateTime, parseDueDate } from './dates.js'
 import { openDatabase } from './db.js'
 import { appProcessRunning, cdpEvaluate, cdpReachable, launchApp } from './app-control.js'
-import { addTasks, deleteTasks, prepareAddItems } from './tasks.js'
+import { addTasks, deleteTasks, prepareAddItems, pendingSyncTasks, readSyncStates } from './tasks.js'
 
 export async function appStoreUsable(options) {
   if (!(options.debugPort > 0)) return false
@@ -18,7 +18,10 @@ export async function appStoreUsable(options) {
  * explanation to surface when the app had to be started (or could not be).
  */
 export async function ensureAppStore(options) {
-  if (await appStoreUsable(options)) return { usable: true, note: '' }
+  if (await appStoreUsable(options)) {
+    const flushed = await flushPendingSync(options)
+    return { usable: true, note: flushNote(flushed) }
+  }
   if (!options.autoLaunch || !(options.debugPort > 0)) return { usable: false, note: '' }
   // A running instance without the port cannot be attached to; the refresh
   // warning already explains how to reopen it.
@@ -29,12 +32,14 @@ export async function ensureAppStore(options) {
       // The window needs a moment to restore its login session; a write that
       // lands before that is rejected by the app.
       const ready = await waitForAppReady(options)
-      return {
-        usable: true,
-        note: ready
+      const flushed = ready ? await flushPendingSync(options) : null
+      const notes = [
+        ready
           ? '应用原本没有运行，已自动带调试端口启动，写入即时生效。'
           : '已自动启动 Todo清单，但登录状态恢复较慢，本次写入可能改为直写数据库。',
-      }
+        flushNote(flushed),
+      ]
+      return { usable: true, note: notes.filter(Boolean).join(' ') }
     }
     return { usable: false, note: `已尝试自动启动 Todo清单，但调试端口未就绪：${launched.message}` }
   } catch (error) {
@@ -42,8 +47,14 @@ export async function ensureAppStore(options) {
   }
 }
 
+function flushNote(flushed) {
+  if (!flushed || flushed.pendingBefore === 0) return ''
+  if (flushed.remaining === 0) return `已补同步 ${flushed.synced} 条之前未上传的本地改动。`
+  return `还有 ${flushed.remaining} 条之前未上传的本地改动没有同步成功，可用 todo_app_sync 再试。`
+}
+
 /** Wait until the app window has restored its store and login session. */
-async function waitForAppReady(options, timeoutMs = 20000) {
+export async function waitForAppReady(options, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     try {
@@ -83,7 +94,7 @@ async function readTaskStates(options, ids) {
 }
 
 /** Ask the app to run one sync round now and report its result. */
-async function syncAppNow(options) {
+export async function syncAppNow(options) {
   const expression = `(async () => {
     const store = window.vuexStore
     if (!store) return JSON.stringify({ ok: false })
@@ -129,6 +140,59 @@ async function verifyPushed(options, beforeVersions) {
     retried: true,
     unreachable: false,
   }
+}
+
+/**
+ * Push whatever is still waiting in the local database. Returns the counts of
+ * unsynced rows read from disk before and after the attempt.
+ */
+export async function flushPendingSync(options) {
+  const before = pendingSyncTasks(options)
+  if (before.length === 0) {
+    return { ran: false, success: true, pendingBefore: 0, pendingAfter: 0, synced: 0, remaining: 0, items: [] }
+  }
+  if (!(await appStoreUsable(options))) {
+    return {
+      ran: false,
+      success: false,
+      pendingBefore: before.length,
+      pendingAfter: before.length,
+      synced: 0,
+      remaining: before.length,
+      items: before,
+    }
+  }
+  const result = await syncAppNow(options)
+  await sleep(400)
+  const after = pendingSyncTasks(options)
+  return {
+    ran: true,
+    success: result.ok !== false && (!result.sync || result.sync.success !== false),
+    pendingBefore: before.length,
+    pendingAfter: after.length,
+    synced: Math.max(0, before.length - after.length),
+    remaining: after.length,
+    items: after,
+  }
+}
+
+/**
+ * Confirm a change against the database rows (not the renderer's memory).
+ * `isApplied(state)` tells whether a row shows the expected, synced state.
+ * When some rows still wait, one more app sync is attempted before giving up.
+ */
+async function confirmSyncedOnDisk(options, ids, isApplied) {
+  const pendingOf = () => {
+    const states = readSyncStates(options, ids)
+    return ids.filter((id) => !isApplied(states.find((state) => state.id === id)))
+  }
+  await sleep(350)
+  let pending = pendingOf()
+  if (pending.length === 0) return { pending: [], retried: false }
+  await syncAppNow(options)
+  await sleep(450)
+  pending = pendingOf()
+  return { pending, retried: true }
 }
 
 /**
@@ -230,12 +294,14 @@ export async function addTasksViaApp(options, input) {
   }
   const createdTaskIds = [...createdIds.values()].filter((id) => typeof id === 'string' && id !== '')
   if (createdTaskIds.length > 0) {
-    const check = await verifyPushed(options, Object.fromEntries(createdTaskIds.map((id) => [id, 0])))
-    if (check.unreachable) {
-      summary.warnings.push('任务已创建，但应用在推送前失去响应；同步结果未确认，应用下次启动时会再推送。')
-    } else if (check.stuck.length > 0) {
+    const { pending } = await confirmSyncedOnDisk(
+      options,
+      createdTaskIds,
+      (state) => Boolean(state && state.synced && !state.deleted),
+    )
+    if (pending.length > 0) {
       summary.warnings.push(
-        `有 ${check.stuck.length} 条任务已在界面里创建，但应用没有推送成功（版本未推进），其他设备暂时看不到；请保持应用运行后再同步一次。`,
+        `有 ${pending.length} 条任务已在界面里创建，但数据库显示还没有同步到账号（仍待推送）；请保持应用运行，再用 todo_app_sync 重试。`,
       )
     }
   }
@@ -314,12 +380,17 @@ export async function deleteTasksViaApp(options, input) {
   if (!parsed.ok) throw new Error(`Todo清单 内删除失败（${parsed.error}）`)
   if (parsed.count === 0) throw new Error('应用里找不到这些任务')
   const warnings = []
-  const check = await verifyPushed(options, parsed.before ?? {})
-  if (check.unreachable) {
-    warnings.push('删除已写入本地，但应用在推送前失去响应；同步结果未确认，云端可能仍是未删除状态，请保持应用运行后重试。')
-  } else if (check.stuck.length > 0) {
+  // The renderer's version can run ahead of what reached disk when the app is
+  // closed right after syncing, so confirm the rows themselves: a deletion is
+  // finished only once the database shows deleted = 1 AND status = 'sync'.
+  const { pending, retried } = await confirmSyncedOnDisk(
+    options,
+    targets.map((row) => String(row.task_id)),
+    (state) => Boolean(state && state.deleted && state.synced),
+  )
+  if (pending.length > 0) {
     warnings.push(
-      `有 ${check.stuck.length} 条删除只写进了本地，应用没有推送成功（版本未推进），云端仍是未删除状态；请保持应用运行后重试。`,
+      `有 ${pending.length} 条删除只写进了本地：数据库显示还没有同步到账号${retried ? '（已自动重试同步一次）' : ''}。请保持 Todo清单 运行，再用 todo_app_sync 或 todo_app_launch 重试。`,
     )
   }
   return {

@@ -1,5 +1,5 @@
 import { toolText, withUiRefresh } from './shared.js'
-import { appStoreUsable, deleteTasksViaApp } from '../app-store.js'
+import { ensureAppStore, deleteTasksViaApp } from '../app-store.js'
 import { deleteTasks } from '../tasks.js'
 
 export function createDeleteTool(options) {
@@ -57,16 +57,22 @@ export function createDeleteTool(options) {
     },
     async execute(args) {
       const input = args ?? {}
-      if (await appStoreUsable(options)) {
+      const ensured = await ensureAppStore(options)
+      if (ensured.usable) {
         try {
-          return await deleteTasksViaApp(options, input)
+          const value = await deleteTasksViaApp(options, input)
+          if (ensured.note) value.warnings.push(ensured.note)
+          return value
         } catch (error) {
           const value = deleteTasks(options, input)
           value.warnings.push(`通过应用删除失败，已改为直写数据库：${error.message}`)
+          if (ensured.note) value.warnings.push(ensured.note)
           return withUiRefresh(options, value)
         }
       }
-      return withUiRefresh(options, deleteTasks(options, input))
+      const value = withUiRefresh(options, deleteTasks(options, input))
+      if (ensured.note) value.warnings.push(ensured.note)
+      return value
     },
   }
 }

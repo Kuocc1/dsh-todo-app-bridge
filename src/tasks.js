@@ -170,6 +170,9 @@ export function addTasks(options, input) {
   if (added.some((entry) => entry.reminder !== null && entry.reminder <= now)) {
     warnings.push('有任务的提醒时间已经过去，应用不会为它再发通知。')
   }
+  if (added.length > 0) {
+    warnings.push('任务已直写本地数据库，尚未上传到账号；用 todo_app_sync 或 todo_app_launch 让应用同步后才会生效。')
+  }
   return {
     addedCount: added.length,
     skippedCount: skipped.length,
@@ -241,11 +244,64 @@ export function deleteTasks(options, input) {
   }
 
   const warnings = []
+  if (targets.length > 0) {
+    warnings.push('删除已直写本地数据库，尚未上传到账号；用 todo_app_sync 或 todo_app_launch 让应用同步后才会生效。')
+  }
   return {
     deletedCount: targets.length,
     date: formatDay(dayStart),
     items: targets.map((row) => `${String(row.task_content ?? '')} · ${String(row.task_id)}`),
     warnings,
+  }
+}
+
+/* ----------------------------------------------------------- sync status */
+
+/**
+ * Local changes the app has not pushed to the account yet. The app marks a
+ * row 'sync' only after the server acknowledged it; 'add', 'update' and
+ * 'delete' are waiting states.
+ */
+export function pendingSyncTasks(options, limit = 100) {
+  const db = openDatabase(options)
+  try {
+    return db
+      .prepare("SELECT task_id, task_content, status, deleted FROM todos WHERE status <> 'sync' ORDER BY update_time DESC LIMIT ?")
+      .all(limit)
+      .map((row) => ({
+        id: String(row.task_id),
+        title: String(row.task_content ?? ''),
+        status: String(row.status ?? ''),
+        deleted: Boolean(row.deleted),
+      }))
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * The persisted state of the given tasks, read straight from the database
+ * file. The app's in-memory store can already report a newer version while
+ * the acknowledgement never reaches disk (e.g. the app is closed right after
+ * syncing), so sync results are confirmed against these rows.
+ */
+export function readSyncStates(options, ids) {
+  if (ids.length === 0) return []
+  const db = openDatabase(options)
+  try {
+    const placeholders = ids.map(() => '?').join(', ')
+    return db
+      .prepare(`SELECT task_id, status, deleted, complete FROM todos WHERE task_id IN (${placeholders})`)
+      .all(...ids)
+      .map((row) => ({
+        id: String(row.task_id),
+        status: String(row.status ?? ''),
+        deleted: Boolean(row.deleted),
+        complete: Boolean(row.complete),
+        synced: row.status === 'sync',
+      }))
+  } finally {
+    db.close()
   }
 }
 
