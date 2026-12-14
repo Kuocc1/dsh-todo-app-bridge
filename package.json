@@ -1,6 +1,6 @@
 {
   "name": "dsh-todo-app-bridge",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "private": true,
   "description": "Read and add planned tasks in the local Todo清单 (todo-list) desktop app.",
   "type": "module",
@@ -11,6 +11,7 @@
   },
   "files": [
     "index.js",
+    "src/**/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

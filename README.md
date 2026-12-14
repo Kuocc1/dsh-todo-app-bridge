@@ -97,6 +97,24 @@
 - 应用升级可能改变数据库结构。结构不匹配时工具会直接报错而不会乱写；此时需要更新插件。
 - 多设备同步由应用自己完成：应用下次启动时会把这些任务上传（`status = 'add'`）。
 
+## 代码结构
+
+| 层 | 文件 | 职责 |
+|---|---|---|
+| 入口 | `index.js` | 只做插件声明与工具注册（`name` / `inject` / `apply`） |
+| 配置 | `src/config.js` | 常量与 `resolveOptions`（默认路径、端口、autoLaunch） |
+| 时间 | `src/dates.js` | 本地日解析与格式化（`YYYY-MM-DD`、`HH:mm`、`today`/`tomorrow`） |
+| 存储 | `src/db.js` | 打开数据库、校验 `todos` 表、`VACUUM INTO` 快照备份 |
+| 清单 | `src/categories.js` | 从应用备份 `critical-state-backup.json` 读清单目录 |
+| 任务域 | `src/tasks.js` | 直接读写 `todos` 表的增、删、查与去重/排序规则 |
+| 进程 | `src/app-control.js` | 启动/关闭/检测应用进程，以及 CDP 连接与刷新 |
+| 应用内操作 | `src/app-store.js` | 经应用窗口完成的新增/删除/完成，并核对推送结果 |
+| 快捷方式 | `src/shortcuts.js` | 给桌面与开始菜单快捷方式加调试端口参数 |
+| 工具层 | `src/tools/*.js` | 一个工具一个工厂：只写 schema、渲染与调用编排 |
+
+分层规则：工具层不直接访问 SQLite；数据库直写只出现在 `tasks.js`；任何需要同步到账号的
+操作必须经由 `app-store.js` 走应用自己的动作。
+
 ## 配置
 
 在 profile 的 `cordis.patch.yml` 中该插件行下配置：
