@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Todo清单 bridge",
+    "description": "Add planned tasks to the Todo清单 (todo-list) app on this computer. Reads the app's local database, lists its lists, and writes tasks with the app's own row fields so they show up in the app and sync to the account. With the app running with its debugging port, new and deleted tasks appear and sync immediately; otherwise they are written to the database and show up the next time the app starts."
+  }
+}

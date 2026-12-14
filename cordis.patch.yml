@@ -1,0 +1,3 @@
+- insert:
+    - id: todo-app-bridge
+      name: 'dsh-todo-app-bridge'
