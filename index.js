@@ -1036,7 +1036,13 @@ async function readTaskStates(options, ids) {
     const ids = ${JSON.stringify(ids)}
     const tasks = ids.map((id) => {
       const entry = store.state.todo.todoList.find((item) => item.taskId === id)
-      return { id, version: entry ? entry.version : null, status: entry ? entry.status : null, deleted: entry ? Boolean(entry.delete) : null }
+      return {
+        id,
+        version: entry ? entry.version : null,
+        status: entry ? entry.status : null,
+        deleted: entry ? Boolean(entry.delete) : null,
+        complete: entry ? Boolean(entry.complete) : null,
+      }
     })
     return JSON.stringify({ ok: true, tasks })
   })()`
@@ -1290,6 +1296,173 @@ export async function deleteTasksViaApp(options, input) {
     items: targets.map((row) => `${String(row.task_content ?? '')} · ${String(row.task_id)}`),
     warnings,
   }
+}
+
+/**
+ * Resolve which tasks an input names: explicit ids, or task text matched
+ * exactly first and as a substring second, optionally limited to one day.
+ * Only unfinished, undeleted rows qualify.
+ */
+function resolveCompleteTargets(options, input) {
+  const clean = (value) => (typeof value === 'string' ? value.trim() : '')
+  const ids = Array.isArray(input?.ids) ? input.ids.map(clean).filter((value) => value !== '') : []
+  const wanted = []
+  if (Array.isArray(input?.titles)) {
+    for (const value of input.titles) {
+      const title = clean(value)
+      if (title !== '' && !wanted.includes(title)) wanted.push(title)
+    }
+  }
+  const single = clean(input?.title)
+  if (single !== '' && !wanted.includes(single)) wanted.push(single)
+  if (ids.length === 0 && wanted.length === 0) {
+    throw new Error('请传入要完成的任务 ids，或至少一个 title')
+  }
+  const dayStart = input?.date === undefined ? null : parseDueDate(input.date)
+  const db = openDatabase(options)
+  const found = new Map()
+  try {
+    if (ids.length > 0) {
+      const placeholders = ids.map(() => '?').join(', ')
+      const rows = db
+        .prepare(
+          `SELECT task_id, task_content, day_start, complete FROM todos `
+          + `WHERE deleted = 0 AND task_id IN (${placeholders})`,
+        )
+        .all(...ids)
+      for (const row of rows) found.set(String(row.task_id), row)
+    }
+    for (const title of wanted) {
+      const conditions = ['deleted = 0', 'task_content = ?']
+      const params = [title]
+      if (dayStart !== null) {
+        conditions.push('day_start = ?')
+        params.push(dayStart)
+      }
+      let row = db
+        .prepare(`SELECT task_id, task_content, day_start, complete FROM todos WHERE ${conditions.join(' AND ')} ORDER BY day_start DESC LIMIT 1`)
+        .get(...params)
+      if (row === undefined) {
+        const likeConditions = ['deleted = 0', 'task_content LIKE ?']
+        const likeParams = [`%${title}%`]
+        if (dayStart !== null) {
+          likeConditions.push('day_start = ?')
+          likeParams.push(dayStart)
+        }
+        row = db
+          .prepare(`SELECT task_id, task_content, day_start, complete FROM todos WHERE ${likeConditions.join(' AND ')} ORDER BY day_start DESC LIMIT 1`)
+          .get(...likeParams)
+      }
+      if (row !== undefined) found.set(String(row.task_id), row)
+    }
+  } finally {
+    db.close()
+  }
+  return [...found.values()]
+}
+
+/**
+ * Complete tasks by clicking their checkbox in the running app window. This is
+ * the only path that reaches the account: the app queues a push for its own
+ * interactions, while rows written straight into the database are ignored by
+ * its sync engine.
+ */
+export async function completeTasksViaApp(options, input) {
+  const targets = resolveCompleteTargets(options, input)
+  const summary = { completedCount: 0, items: [], warnings: [] }
+  if (targets.length === 0) return summary
+  const ids = targets.map((row) => String(row.task_id))
+  const byId = new Map(targets.map((row) => [String(row.task_id), String(row.task_content ?? '')]))
+  const expression = `(async () => {
+    const store = window.vuexStore
+    if (!store) return JSON.stringify({ ok: false, error: 'no-store' })
+    if (!store.state.auth || !store.state.auth.user) return JSON.stringify({ ok: false, error: 'not-logged-in' })
+    const ids = ${JSON.stringify(ids)}
+    const before = {}
+    const clicked = []
+    const missing = []
+    for (const id of ids) {
+      const todo = store.state.todo.todoList.find((item) => item.taskId === id && !item.delete)
+      if (!todo) { missing.push(id); continue }
+      if (todo.complete) { clicked.push(id); continue }
+      const row = document.querySelector('.todo-list-item[data-task-id="' + id + '"]')
+      const box = row ? row.querySelector('input[type="checkbox"]') : null
+      if (!box) { missing.push(id); continue }
+      before[id] = todo.version
+      box.click()
+      clicked.push(id)
+    }
+    let sync = null
+    if (clicked.length > 0) {
+      try { sync = await store.dispatch('todo/syncTodos', { waitForCompletion: true }) } catch (error) { sync = { success: false } }
+    }
+    return JSON.stringify({ ok: true, clicked, missing, before, sync })
+  })()`
+  const parsed = JSON.parse(await cdpEvaluate(options.debugPort, expression, { timeoutMs: 30000 }))
+  if (!parsed.ok) {
+    throw new Error(parsed.error === 'not-logged-in' ? 'Todo清单 未登录' : `Todo清单 内完成失败（${parsed.error}）`)
+  }
+  const clickedIds = parsed.clicked ?? []
+  const missingIds = parsed.missing ?? []
+  if (clickedIds.length === 0) {
+    throw new Error('应用界面里找不到这些任务：确认它们属于当前显示的日期视图')
+  }
+  await sleep(300)
+  const states = await readTaskStates(options, clickedIds)
+  const doneIds = states.filter((state) => state.complete === true).map((state) => state.id)
+  summary.completedCount = doneIds.length
+  summary.items = doneIds.map((id) => `${byId.get(id) ?? ''} · ${id}`)
+  if (missingIds.length > 0) {
+    summary.warnings.push(
+      `有 ${missingIds.length} 条任务不在应用当前显示的列表里，可能属于其他日期：切到那一天再试，或在界面上直接勾选。`,
+    )
+  }
+  if (doneIds.length !== clickedIds.length) {
+    summary.warnings.push(`有 ${clickedIds.length - doneIds.length} 条任务点击后仍未显示为已完成，请在界面里确认。`)
+  }
+  const check = await verifyPushed(options, parsed.before ?? {})
+  if (check.unreachable) {
+    summary.warnings.push('完成已在本地生效，但应用在推送前失去响应；云端是否更新未确认，请保持应用运行后再同步一次。')
+  } else if (check.stuck.length > 0) {
+    summary.warnings.push(
+      `有 ${check.stuck.length} 条完成只写进了本地，应用没有推送成功（版本未推进），其他设备暂时看不到；请保持应用运行后再同步一次。`,
+    )
+  } else if (parsed.sync && parsed.sync.success === false) {
+    summary.warnings.push('完成已在应用里生效，但这次同步没有成功；应用下次启动时会再推送。')
+  }
+  return summary
+}
+
+/**
+ * Degraded path for a closed app: write the completion into the database.
+ * The app reads it on its next start, but its sync engine never uploads a row
+ * changed outside the app, so the account keeps the old state.
+ */
+export function completeTasksDirect(options, input) {
+  const targets = resolveCompleteTargets(options, input)
+  const summary = { completedCount: 0, items: [], warnings: [] }
+  if (targets.length === 0) return summary
+  const db = openDatabase(options)
+  try {
+    const now = Date.now()
+    let version = Number(db.prepare('SELECT MAX(version) AS v FROM todos').get()?.v ?? 0)
+    const update = db.prepare(
+      'UPDATE todos SET complete = 1, update_time = ?, version = ?, status = ?, sync_time = 0 WHERE task_id = ? AND deleted = 0',
+    )
+    for (const row of targets) {
+      version += 1
+      update.run(now, version, 'sync', String(row.task_id))
+      summary.items.push(`${String(row.task_content ?? '')} · ${String(row.task_id)}`)
+    }
+    db.prepare("UPDATE meta SET value = ? WHERE key = 'todosVersion'").run(String(version))
+  } finally {
+    db.close()
+  }
+  summary.completedCount = summary.items.length
+  summary.warnings.push(
+    '这次完成是直写数据库的：云端不会同步（应用的推送只认它自己的操作），界面要等应用下次启动才更新。',
+  )
+  return summary
 }
 
 /* ----------------------------------------------------------------- tools */
@@ -1596,6 +1769,83 @@ function createDeleteTool(options) {
   }
 }
 
+function createCompleteTool(options) {
+  return {
+    name: 'todo_app_complete',
+    description:
+      'Mark tasks as completed in the Todo清单 (todo-list) app. '
+      + 'This clicks the task\'s checkbox in the running app window, which is the only path the app synchronises: it persists the change, pushes it to the account and updates the list immediately. '
+      + 'Give task ids, or a title (exact match first, then a substring) plus an optional date. '
+      + 'The task must be visible in the app\'s current day view; otherwise switch the app to that day first. '
+      + 'Use todo_app_query to find ids. When the app cannot be reached, the completion is written to the database only, and the result says it did not sync.',
+    parameters: {
+      type: 'object',
+      properties: {
+        ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Task ids to complete, as returned by todo_app_query.',
+        },
+        title: {
+          type: 'string',
+          description: 'Task text to complete: exact match first, then a substring match.',
+        },
+        titles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Several task texts to complete in one call.',
+        },
+        date: {
+          type: 'string',
+          description: 'Restrict title matches to this day: YYYY-MM-DD, today, tomorrow, or none. Defaults to any day.',
+        },
+      },
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          completedCount: { type: 'integer' },
+          items: { type: 'array', items: { type: 'string' } },
+          warnings: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['completedCount', 'items', 'warnings'],
+        additionalProperties: false,
+      },
+      render(_args, value) {
+        const lines = value.completedCount === 0
+          ? ['No matching unfinished task to complete.']
+          : [
+            `Completed ${value.completedCount} task(s) in Todo清单:`,
+            ...value.items.map((item) => `- ${item}`),
+          ]
+        for (const warning of value.warnings) lines.push(`Note: ${warning}`)
+        return toolText(lines)
+      },
+    },
+    async execute(args) {
+      const input = args ?? {}
+      const ensured = await ensureAppStore(options)
+      if (ensured.usable) {
+        try {
+          const value = await completeTasksViaApp(options, input)
+          if (ensured.note) value.warnings.push(ensured.note)
+          return value
+        } catch (error) {
+          const value = completeTasksDirect(options, input)
+          value.warnings.push(`通过应用完成失败，已改为直写数据库：${error.message}`)
+          if (ensured.note) value.warnings.push(ensured.note)
+          return withUiRefresh(options, value)
+        }
+      }
+      const value = completeTasksDirect(options, input)
+      if (ensured.note) value.warnings.push(ensured.note)
+      return withUiRefresh(options, value)
+    },
+  }
+}
+
 function createLaunchTool(options) {
   return {
     name: 'todo_app_launch',
@@ -1740,6 +1990,7 @@ export function apply(ctx, config) {
   ctx.tools.register(createQueryTool(options))
   ctx.tools.register(createListsTool(options))
   ctx.tools.register(createDeleteTool(options))
+  ctx.tools.register(createCompleteTool(options))
   ctx.tools.register(createLaunchTool(options))
   ctx.tools.register(createShortcutTool(options))
   ctx.tools.register(createCloseTool(options))
